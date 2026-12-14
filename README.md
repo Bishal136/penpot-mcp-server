@@ -1,244 +1,202 @@
-> [!IMPORTANT]
-> This repository has been archived on 2026-02-03.  
-> Its contents have been fully integrated into the main Penpot repository:
-> https://github.com/penpot/penpot/tree/develop/mcp
+# Penpot MCP Server (Self-Hosted Domain & Docker Edition)
 
-![mcp-server-cover-github-1](https://github.com/user-attachments/assets/dcd14e63-fecd-424f-9a50-c1b1eafe2a4f)
+> [!NOTE]
+> **Attribution & Upstream Credit**
+> This repository is a customized fork based on the original **Penpot MCP Server** ([`penpot/penpot-mcp`](https://github.com/penpot/penpot-mcp) / [`oraios/penpot-mcp`](https://github.com/oraios/penpot-mcp)), whose upstream development has been integrated into [`penpot/penpot/tree/develop/mcp`](https://github.com/penpot/penpot/tree/develop/mcp).
+> All core Penpot MCP architecture, plugin bridge, and tool implementations belong to the original authors and contributors, redistributed here under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE).
 
-# Penpot's Official MCP Server
+A production-ready, self-contained **Docker Compose + Nginx + Cloudflare Tunnel** wrapper around the Penpot Model Context Protocol (MCP) server. It lets you expose both the **Penpot MCP Plugin** and the **MCP HTTP/SSE endpoints** under a single custom HTTPS domain (for example, `https://penpot.bishal.cloud`) so browser-based AI tools, Antigravity, Gemini, Claude, and Penpot Web (`https://design.penpot.app`) can connect cleanly without localhost or mixed-content (`ws://`) browser blocks.
 
-Penpot integrates a LLM layer built on the Model Context Protocol (MCP) via Penpot's Plugin API to interact with a Penpot design file. Penpot's MCP server enables LLMs to perfom data queries, transformation and creation operations.
+---
 
-Penpot's MCP Server is unlike any other you've seen. You get design-to- design, code-to-design and design-code supercharged workflows.
+## What Was Updated in This Fork
 
+Compared to the upstream [`penpot/penpot-mcp`](https://github.com/penpot/penpot-mcp) repository, this fork adds:
 
-[![Penpot MCP video playlist](https://github.com/user-attachments/assets/204f1d99-ce51-41dd-a5dd-1ef739f8f089)](https://www.youtube.com/playlist?list=PLgcCPfOv5v57SKMuw1NmS0-lkAXevpn10)
+1. **Self-Contained Docker Compose Stack (`docker-compose.yml`, `docker/`)**
+   - **`mcp-server`** ([`docker/mcp-server.Dockerfile`](docker/mcp-server.Dockerfile)): Multi-stage Node 22 Slim image running the MCP HTTP/SSE server (`4401`) and WebSocket plugin bridge (`4402`) as a non-root `node` user.
+   - **`gateway`** ([`docker/gateway.Dockerfile`](docker/gateway.Dockerfile), [`docker/nginx.conf`](docker/nginx.conf)): Nginx Alpine reverse proxy serving the compiled Penpot Plugin UI at `/` and routing `/mcp`, `/sse`, `/messages`, `/health`, and `/ws` under one origin.
+   - **`cloudflared`** (`tunnel` profile): Runs Cloudflare Tunnel directly inside Docker using local `.cloudflared/config.yml` credentials—no router port-forwarding or public static IP required.
 
+2. **Browser-Ready MCP Middleware, Security & Session Fixes ([`mcp-server/src/`](mcp-server/src/))**
+   - **Per-session `McpServer` instances** ([`PenpotMcpServer.ts`](mcp-server/src/PenpotMcpServer.ts)): Creates an isolated `McpServer` per Streamable HTTP / SSE session so reconnecting or concurrent clients do not collide on a single transport.
+   - **MCP CORS middleware** ([`corsMiddleware.ts`](mcp-server/src/middlewares/corsMiddleware.ts)): Answers `OPTIONS` preflight with `204`, exposes `Mcp-Session-Id` (`Access-Control-Expose-Headers`), and sets `Access-Control-Allow-Private-Network: true`.
+   - **Optional Token Auth** ([`authMiddleware.ts`](mcp-server/src/middlewares/authMiddleware.ts)): Constant-time (`crypto.timingSafeEqual`) protection via `Authorization: Bearer <token>` or `?token=<token>` (with `/sse` → `/messages?token=...` continuity).
+   - **Error handling, Health & Graceful Shutdown** ([`catchAsync.ts`](mcp-server/src/middlewares/catchAsync.ts), [`errorHandler.ts`](mcp-server/src/middlewares/errorHandler.ts), [`PluginBridge.ts`](mcp-server/src/PluginBridge.ts)): Added `trust proxy`, unauthenticated `GET /health` probe, centralized Express error handling, and clean HTTP + WebSocket shutdown.
+
+3. **Automatic `wss://` WebSocket Resolution ([`penpot-plugin/`](penpot-plugin/))**
+   - **Protocol-aware WebSocket URL** ([`wsUrl.ts`](penpot-plugin/src/wsUrl.ts), [`main.ts`](penpot-plugin/src/main.ts), [`vite.config.ts`](penpot-plugin/vite.config.ts)): When `PENPOT_MCP_WEBSOCKET_URL=auto` (used in Docker builds), the plugin resolves `wss://<host>/ws` over HTTPS and `ws://<host>/ws` over HTTP, avoiding Chromium mixed-content blocks while keeping `ws://localhost:4402` intact for local dev.
+
+4. **Tests, Scripts & Documentation**
+   - Unit tests using Node's built-in test runner (`npm test`) covering Express middlewares ([`middlewares.test.ts`](mcp-server/tests/middlewares.test.ts)) and WebSocket URL resolution ([`wsUrl.test.ts`](penpot-plugin/tests/wsUrl.test.ts)).
+   - App lifecycle scripts (`app:build`, `app:up`, `app:tunnel`, `app:down`, `app:logs`) in [`package.json`](package.json) and a full setup guide in [`docs/domain-cloudflare-setup.md`](docs/domain-cloudflare-setup.md).
+
+---
 
 ## Architecture
 
-The **Penpot MCP Server** exposes tools to AI clients (LLMs), which support the retrieval
-of design data as well as the modification and creation of design elements.
-The MCP server communicates with Penpot via the dedicated **Penpot MCP Plugin**,
-which connects to the MCP server via WebSocket.  
-This enables the LLM to carry out tasks in the context of a design file by 
-executing code that leverages the Penpot Plugin API.
-The LLM is free to write and execute arbitrary code snippets
-within the Penpot Plugin environment to accomplish its tasks.
+```text
+Browser / AI Client (Antigravity, Gemini, Claude, etc.)
+        │
+        │  HTTPS (/mcp, /sse, /messages)
+        ▼
+┌─────────────────────────────────────────┐
+│  Cloudflare Edge (https://your-domain)  │
+└───────────────────┬─────────────────────┘
+                    │ Outbound QUIC Tunnel (cloudflared)
+                    ▼
+┌─────────────────────────────────────────┐
+│  Nginx Gateway (gateway:80)             │
+│   ├── /, /manifest.json  ──▶ Plugin UI  │
+│   ├── /mcp, /sse, /health ─▶ :4401      │
+│   └── /ws (WSS Upgrade)  ──▶ :4402      │
+└───────────────────┬─────────────────────┘
+                    ▼
+┌─────────────────────────────────────────┐
+│  Penpot MCP Server (mcp-server)         │
+│   └── PluginBridge ◀── wss://.../ws ──▶ Penpot Web Plugin
+└─────────────────────────────────────────┘
+```
 
-![Architecture](resources/architecture.png)
+---
 
-This repository thus contains not only the MCP server implementation itself
-but also the supporting Penpot MCP Plugin 
-(see section [Repository Structure](#repository-structure) below).
+## Quick Start (Docker Compose + Cloudflare Tunnel)
 
-## Demonstration
-
-[![Video](https://v32155.1blu.de/penpot/PenpotFest2025_thumbnail.png)](https://v32155.1blu.de/penpot/PenpotFest2025.mp4)
-
-
-## Usage
-
-To use the Penpot MCP server, you must
- * run the MCP server and connect your AI client to it,
- * run the web server providing the Penpot MCP plugin, and
- * open the Penpot MCP plugin in Penpot and connect it to the MCP server. 
-
-Follow the steps below to enable the integration.
-
+> Full step-by-step details are also available in [`docs/domain-cloudflare-setup.md`](docs/domain-cloudflare-setup.md).
 
 ### Prerequisites
+- [Docker](https://docs.docker.com/get-docker/) & Docker Compose
+- A domain managed on **Cloudflare DNS**
 
-The project requires [Node.js](https://nodejs.org/) (tested with v22).
-Following the installation of Node.js, the tools `npm` and `npx` should be 
-available in your terminal.
+### 1. Configure Environment
+```bash
+cp .env.example .env
+```
+Edit `.env` and set:
+- `PENPOT_MCP_DOMAIN=your-subdomain.example.com`
+- `PENPOT_MCP_AUTH_TOKEN=$(openssl rand -hex 32)` (strongly recommended for public endpoints)
+- `CLOUDFLARED_UID` / `CLOUDFLARED_GID` matching `id -u` / `id -g`
+- Uncomment `COMPOSE_PROFILES=tunnel` if you want `docker compose up -d` to always include `cloudflared`
 
-### 1. Build & Launch the MCP Server and the Plugin Server
+### 2. Create & Route the Cloudflare Tunnel (via Docker CLI)
+```bash
+mkdir -p .cloudflared
 
-If it's your first execution, install the required dependencies:
-```shell
-npm install
+# 1. Authenticate with Cloudflare (opens a browser link once)
+docker run --rm -it --user "$(id -u):$(id -g)" -e HOME=/etc/cloudflared \
+  -v "$PWD/.cloudflared:/etc/cloudflared" \
+  cloudflare/cloudflared:latest tunnel login
+
+# 2. Create the tunnel and credentials file
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/etc/cloudflared \
+  -v "$PWD/.cloudflared:/etc/cloudflared" \
+  cloudflare/cloudflared:latest tunnel create \
+  --credentials-file /etc/cloudflared/credentials.json \
+  penpot-mcp
+
+# 3. Map your subdomain to the tunnel
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/etc/cloudflared \
+  -v "$PWD/.cloudflared:/etc/cloudflared" \
+  cloudflare/cloudflared:latest tunnel route dns \
+  penpot-mcp your-subdomain.example.com
+```
+Create `.cloudflared/config.yml` (replace `<TUNNEL_ID>` with the UUID printed in step 2):
+```yaml
+tunnel: <TUNNEL_ID>
+credentials-file: /etc/cloudflared/credentials.json
+
+ingress:
+  - hostname: your-subdomain.example.com
+    service: http://gateway:80
+  - service: http_status:404
 ```
 
-Then build all components and start the two servers:
-```shell
+### 3. Build & Run
+```bash
+# Build and start mcp-server + gateway + cloudflared
+npm run app:tunnel
+
+# Check health
+curl https://your-subdomain.example.com/health
+
+# View logs / stop
+npm run app:logs
+npm run app:down
+```
+
+---
+
+## Connecting Penpot & MCP Clients
+
+### 1. Load the Plugin in Penpot
+1. Open your design file in [Penpot](https://design.penpot.app).
+2. Open **Plugins** → **Install plugin by URL** and enter:
+   ```text
+   https://your-subdomain.example.com/manifest.json
+   ```
+3. Open the plugin UI and click **Connect to MCP server** (keep the plugin popup open while working).
+
+### 2. Connect AI Clients
+
+- **Antigravity (`~/.gemini/config/mcp_config.json`):**
+  ```json
+  {
+    "mcpServers": {
+      "penpot": {
+        "url": "https://your-subdomain.example.com/mcp?token=YOUR_PENPOT_MCP_AUTH_TOKEN"
+      }
+    }
+  }
+  ```
+- **Gemini CLI:**
+  ```bash
+  gemini mcp add --scope user --transport http \
+    --header "Authorization: Bearer YOUR_PENPOT_MCP_AUTH_TOKEN" \
+    penpot https://your-subdomain.example.com/mcp
+  ```
+- **Claude Code:**
+  ```bash
+  claude mcp add penpot -t http \
+    -H "Authorization: Bearer YOUR_PENPOT_MCP_AUTH_TOKEN" \
+    https://your-subdomain.example.com/mcp
+  ```
+- **Gemini Web (`gemini.google.com` → Settings → Connected Apps → Custom Apps):**
+  Add `https://your-subdomain.example.com/mcp?token=YOUR_PENPOT_MCP_AUTH_TOKEN` as a remote Streamable HTTP MCP server. *(Note: if your client strips query parameters and does not support static Bearer headers, leave `PENPOT_MCP_AUTH_TOKEN` empty only for temporary trusted sessions and stop the tunnel when finished.)*
+
+---
+
+## Local Development (Without Docker)
+
+Original local workflow remains fully supported:
+```bash
+npm install
 npm run bootstrap
 ```
+- Plugin manifest: `http://localhost:4400/manifest.json`
+- Streamable HTTP MCP: `http://localhost:4401/mcp`
+- Legacy SSE MCP: `http://localhost:4401/sse`
+- Unit tests: `npm test`
 
-This bootstrap command will: 
-  * install dependencies for all components (`npm run install:all`)
-  * build all components (`npm run build:all`)
-  * start all components (`npm run start:all`)
+---
 
+## Environment Variables
 
-### 2. Load the Plugin in Penpot and Establish the Connection
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `PENPOT_MCP_DOMAIN` | Public domain name served via Nginx / Cloudflare Tunnel | `penpot.bishal.cloud` |
+| `PENPOT_MCP_GATEWAY_PORT` | Localhost loopback port bound to the Nginx gateway | `4400` |
+| `PENPOT_MCP_WEBSOCKET_URL` | Plugin WebSocket URL (`auto` resolves `wss://<host>/ws` over HTTPS) | `ws://localhost:4402` (dev) / `auto` (Docker) |
+| `PENPOT_MCP_REMOTE_MODE` | Disables local filesystem access tools (`import_image`) when `true` | `false` (dev) / `true` (Docker) |
+| `PENPOT_MCP_AUTH_TOKEN` | Optional Bearer / `?token=` secret protecting `/mcp`, `/sse`, `/messages` | *(disabled)* |
+| `PENPOT_MCP_CORS_ORIGINS` | Allowed browser origins (`*` or comma-separated list) | `*` |
+| `PENPOT_MCP_SERVER_LISTEN_ADDRESS` | Bind address for `mcp-server` | `localhost` (dev) / `0.0.0.0` (Docker) |
+| `PENPOT_MCP_SERVER_PORT` | HTTP/SSE MCP server port | `4401` |
+| `PENPOT_MCP_WEBSOCKET_PORT` | WebSocket bridge port | `4402` |
+| `PENPOT_MCP_LOG_LEVEL` | Log level (`trace`, `debug`, `info`, `warn`, `error`) | `info` |
 
-> [!NOTE]
-> **Browser Connectivity Restrictions**
->
-> Starting with Chromium version 142, the private network access (PNA) restrictions have been hardened,
-> and when connecting to `localhost` from a web application served from a different origin
-> (such as https://design.penpot.app), the connection must explicitly be allowed.
-> 
-> Most Chromium-based browsers (e.g. Chrome, Vivaldi) will display a popup requesting permission
-> to access the local network. Be sure to approve the request to allow the connection.
-> 
-> Some browsers take additional security measures, and you may need to disable them.
-> For example, in Brave, disable the "Shield" for the Penpot website to allow local network access.
-> 
-> If your browser refuses to connect to the locally served plugin, check its configuration or 
-> try a different browser (e.g. Firefox) that does not enforce these restrictions.
+---
 
-1. Open Penpot in your browser
-2. Navigate to a design file
-3. Open the Plugins menu
-4. Load the plugin using the development URL (`http://localhost:4400/manifest.json` by default)
-5. Open the plugin UI
-6. In the plugin UI, click "Connect to MCP server".
-   The connection status should change from "Not connected" to "Connected to MCP server".  
-   (Check the browser's developer console for WebSocket connection logs.
-   Check the MCP server terminal for WebSocket connection messages.)
+## Credits & License
 
-> [!IMPORTANT]
-> Do not close the plugin's UI while using the MCP server, as this will close the connection.
-
-### 3. Connect an MCP Client
-
-By default, the server runs on port 4401 and provides:
-
-- **Modern Streamable HTTP endpoint**: `http://localhost:4401/mcp`
-- **Legacy SSE endpoint**: `http://localhost:4401/sse`
-
-These endpoints can be used directly by MCP clients that support them.
-Simply configure the client to connect the MCP server by providing the respective URL.
-
-When using a client that only supports stdio transport,
-a proxy like `mcp-remote` is required.
-
-#### Using a Proxy for stdio Transport
-
-The `mcp-remote` package can proxy stdio transport to HTTP/SSE, 
-allowing clients that support only stdio to connect to the MCP server indirectly.
-
-1. Install `mcp-remote` globally if you haven't already:
-
-        npm install -g mcp-remote
-
-2. Use `mcp-remote` to provide the launch command for your MCP client:
-
-        npx -y mcp-remote http://localhost:4401/sse --allow-http
-
-#### Example: Claude Desktop
-
-For Windows and macOS, there is the official [Claude Desktop app](https://claude.ai/download), which you can use as an MCP client.
-For Linux, there is an [unofficial community version](https://github.com/aaddrick/claude-desktop-debian).
-
-Since Claude Desktop natively supports only stdio transport, you will need to use a proxy like `mcp-remote`.
-Install it as described above.
-
-To add the server to Claude Desktop's configuration, locate the configuration file (or find it via Menu / File / Settings / Developer):
-
-- **Windows**: `%APPDATA%/Claude/claude_desktop_config.json`
-- **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Linux**: `~/.config/Claude/claude_desktop_config.json`
-
-Add a `penpot` entry under `mcpServers` with the following content: 
-
-```json
-{
-    "mcpServers": {
-        "penpot": {
-            "command": "npx",
-            "args": ["-y", "mcp-remote", "http://localhost:4401/sse", "--allow-http"]
-        }
-    }
-}
-```
-
-After updating the configuration file, restart Claude Desktop completely for the changes to take effect.
-
-> [!IMPORTANT] 
-> Be sure to fully quit the app for the changes to take effect; closing the window is *not* sufficient.   
-> To fully terminate the app, choose Menu / File / Quit.
-
-After the restart, you should see the MCP server listed when clicking on the "Search and tools" icon at the bottom
-of the prompt input area.
-
-#### Example: Claude Code
-
-To add the Penpot MCP server to a Claude Code project, issue the command
-
-    claude mcp add penpot -t http http://localhost:4401/mcp
-
-## Repository Structure
-
-This repository is a monorepo containing four main components:
-
-1. **Common Types** (`common/`):
-    - Shared TypeScript definitions for request/response protocol
-    - Ensures type safety across server and plugin components
-
-2. **Penpot MCP Server** (`mcp-server/`):
-    - Provides MCP tools to LLMs for Penpot interaction
-    - Runs a WebSocket server accepting connections from the Penpot MCP plugin
-    - Implements request/response correlation with unique task IDs
-    - Handles task timeouts and proper error reporting
-
-3. **Penpot MCP Plugin** (`penpot-plugin/`):
-    - Connects to the MCP server via WebSocket
-    - Executes tasks in Penpot using the Plugin API
-    - Sends structured responses back to the server#
-
-4. **Helper Scripts** (`python-scripts/`):
-    - Python scripts that prepare data for the MCP server (development use)
-
-The core components are written in TypeScript, rendering interactions with the
-Penpot Plugin API both natural and type-safe.
-
-## Configuration
-
-The Penpot MCP server can be configured using environment variables. All configuration
-options use the `PENPOT_MCP_` prefix for consistency.
-
-### Server Configuration
-
-| Environment Variable               | Description                                                                | Default      |
-|------------------------------------|----------------------------------------------------------------------------|--------------|
-| `PENPOT_MCP_SERVER_LISTEN_ADDRESS` | Address on which the MCP server listens (binds to)                         | `localhost`  |
-| `PENPOT_MCP_SERVER_PORT`           | Port for the HTTP/SSE server                                               | `4401`       |
-| `PENPOT_MCP_WEBSOCKET_PORT`        | Port for the WebSocket server (plugin connection)                          | `4402`       |
-| `PENPOT_MCP_REPL_PORT`             | Port for the REPL server (development/debugging)                           | `4403`       |
-| `PENPOT_MCP_SERVER_ADDRESS`        | Hostname or IP address via which clients can reach the MCP server          | `localhost`  |
-| `PENPOT_MCP_REMOTE_MODE`           | Enable remote mode (disables file system access). Set to `true` to enable. | `false`      |
-
-### Logging Configuration
-
-| Environment Variable   | Description                                          | Default  |
-|------------------------|------------------------------------------------------|----------|
-| `PENPOT_MCP_LOG_LEVEL` | Log level: `trace`, `debug`, `info`, `warn`, `error` | `info`   |
-| `PENPOT_MCP_LOG_DIR`   | Directory for log files                              | `logs`   |
-
-### Plugin Server Configuration
-
-| Environment Variable                      | Description                                                                             | Default      |
-|-------------------------------------------|-----------------------------------------------------------------------------------------|--------------|
-| `PENPOT_MCP_PLUGIN_SERVER_LISTEN_ADDRESS` | Address on which the plugin web server listens (single address or comma-separated list) | (local only) |
-
-## Beyond Local Execution
-
-The above instructions describe how to run the MCP server and plugin server locally.
-We are working on enabling remote deployments of the MCP server, particularly
-in [multi-user mode](docs/multi-user-mode.md), where multiple Penpot users will
-be able to connect to the same MCP server instance.
-
-To run the server remotely (even for a single user), 
-you may set the following environment variables to configure the two servers
-(MCP server & plugin server) appropriately:
- * `PENPOT_MCP_REMOTE_MODE=true`: This ensures that the MCP server is operating
-   in remote mode, with local file system access disabled.
- * `PENPOT_MCP_SERVER_LISTEN_ADDRESS` and `PENPOT_MCP_PLUGIN_SERVER_LISTEN_ADDRESS`: 
-   Set these according to your requirements for remote connectivity.
-   To bind all interfaces, use `0.0.0.0` (use caution in untrusted networks).
- * `PENPOT_MCP_SERVER_ADDRESS=<your-address>`: This sets the hostname or IP address
-   where the MCP server can be reached. The Penpot MCP Plugin uses this to construct
-   the WebSocket URL as `ws://<your-address>:<port>` (default port: `4402`).
+- **Original Project:** [Penpot MCP Server](https://github.com/penpot/penpot-mcp) by the Penpot & Oraios teams ([upstream Penpot integration](https://github.com/penpot/penpot/tree/develop/mcp)).
+- **License:** [Mozilla Public License Version 2.0 (MPL-2.0)](LICENSE).

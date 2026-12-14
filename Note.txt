@@ -1,0 +1,15 @@
+cd /home/bishal/penpot-mcp
+docker compose up -d
+
+docker compose ps
+curl https://penpot.bishal.cloud/health
+
+npm run app:logs
+npm run app:down
+
+
+grep PENPOT_MCP_AUTH_TOKEN /home/bishal/penpot-mcp/.env
+
+"penpot": {
+  "url": "https://penpot.bishal.cloud/mcp?token=21d99e060f1d644add37c8a37c881f92d864c9b72600936b"
+}
