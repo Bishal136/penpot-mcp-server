@@ -1,5 +1,6 @@
 import "./style.css";
 import { resolveWebSocketUrl } from "./wsUrl";
+import { getReconnectDelayMs, shouldAutoReconnect } from "./reconnect";
 
 // get the current theme from the URL
 const searchParams = new URLSearchParams(window.location.search);
@@ -11,7 +12,32 @@ console.log("Penpot MCP multi-user mode:", isMultiUserMode);
 
 // WebSocket connection management
 let ws: WebSocket | null = null;
+let shouldKeepConnected = false;
+let reconnectAttempt = 0;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const statusElement = document.getElementById("connection-status");
+
+function clearReconnectTimer(): void {
+    if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
+function scheduleReconnect(reason?: string): void {
+    clearReconnectTimer();
+    const delayMs = getReconnectDelayMs(reconnectAttempt);
+    reconnectAttempt += 1;
+    const delaySec = Math.round(delayMs / 1000);
+    const suffix = reason ? `${reason} — reconnecting in ${delaySec}s...` : `reconnecting in ${delaySec}s...`;
+    updateConnectionStatus("Disconnected", false, suffix);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (shouldKeepConnected) {
+            connectToMcpServer();
+        }
+    }, delayMs);
+}
 
 /**
  * Updates the connection status display element.
@@ -46,8 +72,14 @@ function sendTaskResponse(response: any): void {
  * Establishes a WebSocket connection to the MCP server.
  */
 function connectToMcpServer(): void {
+    clearReconnectTimer();
+
     if (ws?.readyState === WebSocket.OPEN) {
-        updateConnectionStatus("Already connected", true);
+        updateConnectionStatus("Connected to MCP server", true);
+        return;
+    }
+    if (ws?.readyState === WebSocket.CONNECTING) {
+        updateConnectionStatus("Connecting...", false);
         return;
     }
 
@@ -63,6 +95,8 @@ function connectToMcpServer(): void {
 
         ws.onopen = () => {
             console.log("Connected to MCP server");
+            reconnectAttempt = 0;
+            clearReconnectTimer();
             updateConnectionStatus("Connected to MCP server", true);
         };
 
@@ -78,26 +112,56 @@ function connectToMcpServer(): void {
         };
 
         ws.onclose = (event: CloseEvent) => {
-            console.log("Disconnected from MCP server");
+            console.log("Disconnected from MCP server", event.code, event.reason);
             const message = event.reason || undefined;
-            updateConnectionStatus("Disconnected", false, message);
             ws = null;
+            if (shouldKeepConnected && shouldAutoReconnect(event.code, false)) {
+                scheduleReconnect(message);
+            } else {
+                updateConnectionStatus("Disconnected", false, message);
+            }
         };
 
         ws.onerror = (error) => {
             console.error("WebSocket error:", error);
             // note: WebSocket error events typically don't contain detailed error messages
-            updateConnectionStatus("Connection error", false);
+            if (!shouldKeepConnected) {
+                updateConnectionStatus("Connection error", false);
+            }
         };
     } catch (error) {
         console.error("Failed to connect to MCP server:", error);
         const message = error instanceof Error ? error.message : undefined;
-        updateConnectionStatus("Connection failed", false, message);
+        if (shouldKeepConnected) {
+            scheduleReconnect(message);
+        } else {
+            updateConnectionStatus("Connection failed", false, message);
+        }
     }
 }
 
 document.querySelector("[data-handler='connect-mcp']")?.addEventListener("click", () => {
+    shouldKeepConnected = true;
+    reconnectAttempt = 0;
     connectToMcpServer();
+});
+
+window.addEventListener("online", () => {
+    if (shouldKeepConnected && (!ws || ws.readyState === WebSocket.CLOSED)) {
+        reconnectAttempt = 0;
+        connectToMcpServer();
+    }
+});
+
+document.addEventListener("visibilitychange", () => {
+    if (
+        document.visibilityState === "visible" &&
+        shouldKeepConnected &&
+        (!ws || ws.readyState === WebSocket.CLOSED)
+    ) {
+        reconnectAttempt = 0;
+        connectToMcpServer();
+    }
 });
 
 // Listen plugin.ts messages

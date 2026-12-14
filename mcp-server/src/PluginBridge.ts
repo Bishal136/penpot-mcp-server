@@ -3,6 +3,7 @@ import * as http from "http";
 import { PluginTask } from "./PluginTask";
 import { PluginTaskResponse, PluginTaskResult } from "@penpot-mcp/common";
 import { createLogger } from "./logger";
+import { startWebSocketHeartbeat } from "./utils/wsHeartbeat";
 import type { PenpotMcpServer } from "./PenpotMcpServer";
 
 interface ClientConnection {
@@ -21,6 +22,7 @@ export class PluginBridge {
     private readonly clientsByToken: Map<string, ClientConnection> = new Map();
     private readonly pendingTasks: Map<string, PluginTask<any, any>> = new Map();
     private readonly taskTimeouts: Map<string, NodeJS.Timeout> = new Map();
+    private readonly stopHeartbeat: () => void;
 
     constructor(
         public readonly mcpServer: PenpotMcpServer,
@@ -29,6 +31,11 @@ export class PluginBridge {
     ) {
         this.wsServer = new WebSocketServer({ port: port });
         this.setupWebSocketHandlers();
+        const pingIntervalMs = parseInt(process.env.PENPOT_MCP_WS_PING_INTERVAL_MS ?? "25000", 10);
+        this.stopHeartbeat = startWebSocketHeartbeat(this.wsServer, {
+            intervalMs: Number.isFinite(pingIntervalMs) ? pingIntervalMs : 25000,
+            logger: this.logger,
+        });
     }
 
     /**
@@ -236,6 +243,7 @@ export class PluginBridge {
      * Closes all active plugin WebSocket connections and shuts down the WebSocket server.
      */
     public async close(): Promise<void> {
+        this.stopHeartbeat();
         for (const timeoutHandle of this.taskTimeouts.values()) {
             clearTimeout(timeoutHandle);
         }
