@@ -224,4 +224,35 @@ export class PluginBridge {
 
         return await task.getResultPromise();
     }
+
+    /**
+     * Returns the number of currently connected Penpot plugin WebSocket clients.
+     */
+    public getConnectedClientCount(): number {
+        return this.connectedClients.size;
+    }
+
+    /**
+     * Closes all active plugin WebSocket connections and shuts down the WebSocket server.
+     */
+    public async close(): Promise<void> {
+        for (const timeoutHandle of this.taskTimeouts.values()) {
+            clearTimeout(timeoutHandle);
+        }
+        this.taskTimeouts.clear();
+        this.pendingTasks.clear();
+
+        for (const { socket } of this.connectedClients.values()) {
+            socket.terminate();
+        }
+        this.connectedClients.clear();
+        this.clientsByToken.clear();
+
+        await new Promise<void>((resolve) => {
+            this.wsServer.close(() => {
+                this.logger.info("WebSocket server stopped");
+                resolve();
+            });
+        });
+    }
 }

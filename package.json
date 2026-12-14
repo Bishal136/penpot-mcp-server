@@ -10,6 +10,12 @@
     "start:all-multi-user": "concurrently --names \"MCP-SERVER,PLUGIN-SERVER\" --prefix-colors \"cyan,magenta\" --kill-others-on-fail \"npm --prefix mcp-server run start:multi-user\" \"npm --prefix penpot-plugin run dev:multi-user\"",
     "bootstrap": "npm run install:all && npm run build:all && npm run start:all",
     "bootstrap:multi-user": "npm run install:all && npm run build:all-multi-user && npm run start:all-multi-user",
+    "test": "node --test mcp-server/tests/*.test.ts penpot-plugin/tests/*.test.ts",
+    "app:build": "docker compose build",
+    "app:up": "docker compose up -d --build",
+    "app:tunnel": "docker compose --profile tunnel up -d --build",
+    "app:down": "docker compose --profile tunnel down",
+    "app:logs": "docker compose --profile tunnel logs -f",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

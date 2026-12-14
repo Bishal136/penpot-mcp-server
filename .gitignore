@@ -9,3 +9,12 @@ temp
 # Log files
 logs/
 *.log
+
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
+# Cloudflare Tunnel credentials
+.cloudflared/
+.env.example

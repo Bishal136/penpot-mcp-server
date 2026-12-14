@@ -7,8 +7,16 @@ console.log("Will define IS_MULTI_USER_MODE as:", JSON.stringify(process.env.MUL
 
 const serverAddress = process.env.PENPOT_MCP_SERVER_ADDRESS || "localhost";
 const websocketPort = process.env.PENPOT_MCP_WEBSOCKET_PORT || "4402";
-const websocketUrl = `ws://${serverAddress}:${websocketPort}`;
+const websocketUrl =
+    process.env.PENPOT_MCP_WEBSOCKET_URL?.trim() || `ws://${serverAddress}:${websocketPort}`;
 console.log("Will define PENPOT_MCP_WEBSOCKET_URL as:", JSON.stringify(websocketUrl));
+
+const allowedHosts = [
+    ...(process.env.PENPOT_MCP_PLUGIN_SERVER_LISTEN_ADDRESS
+        ? process.env.PENPOT_MCP_PLUGIN_SERVER_LISTEN_ADDRESS.split(",").map((h) => h.trim())
+        : []),
+    ...(process.env.PENPOT_MCP_DOMAIN ? [process.env.PENPOT_MCP_DOMAIN.trim()] : []),
+].filter(Boolean);
 
 export default defineConfig({
     plugins: [
@@ -35,9 +43,7 @@ export default defineConfig({
     preview: {
         port: 4400,
         cors: true,
-        allowedHosts: process.env.PENPOT_MCP_PLUGIN_SERVER_LISTEN_ADDRESS
-            ? process.env.PENPOT_MCP_PLUGIN_SERVER_LISTEN_ADDRESS.split(",").map((h) => h.trim())
-            : [],
+        allowedHosts,
     },
     define: {
         IS_MULTI_USER_MODE: JSON.stringify(process.env.MULTI_USER_MODE === "true"),

@@ -1,4 +1,5 @@
 import "./style.css";
+import { resolveWebSocketUrl } from "./wsUrl";
 
 // get the current theme from the URL
 const searchParams = new URLSearchParams(window.location.search);
@@ -51,7 +52,7 @@ function connectToMcpServer(): void {
     }
 
     try {
-        let wsUrl = PENPOT_MCP_WEBSOCKET_URL;
+        let wsUrl = resolveWebSocketUrl(PENPOT_MCP_WEBSOCKET_URL, window.location);
         if (isMultiUserMode) {
             // TODO obtain proper userToken from penpot
             const userToken = "dummyToken";
